@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""G10S 语音桥 —— 把 3K G10S 飞鼠的语音键接到 Windows 语音输入（Win+H）。
+"""G10S Remote Plus —— 把 3K G10S 飞鼠的语音键接到 Windows 语音输入（Win+H）。
 
 原理
 ----
@@ -15,16 +15,17 @@ G10S 的 2.4G 接收器（XING WEI 2.4G USB, VID_1915&PID_1025）暴露：
 
 安装 / 卸载
 -----------
-    G10SVoice.exe --install     安装到 %LOCALAPPDATA%\\Programs\\G10SVoice（用户级，不需要管理员）
-    G10SVoice.exe --uninstall   卸载（删自启、删注册表项、删程序与配置目录）
+    G10SRemotePlus.exe --install     安装到 %LOCALAPPDATA%\\Programs\\G10SRemotePlus（用户级，不需要管理员）
+    G10SRemotePlus.exe --uninstall   卸载（删自启、删注册表项、删程序与配置目录）
     不带参数双击：未安装会问要不要装；已安装就直接启动（托盘图标）
 
-数据目录：%LOCALAPPDATA%\\G10SVoice（config.json / g10s_voice.log）
+数据目录：%LOCALAPPDATA%\\G10SRemotePlus（config.json / g10s_voice.log）
 """
 from __future__ import annotations
 
 import ctypes
 import json
+import queue
 import os
 import subprocess
 import sys
@@ -33,17 +34,18 @@ import time
 import traceback
 import winsound
 
-APP_NAME = "G10S 语音桥"
-APP_VERSION = "1.0.0"
+panel_events = queue.SimpleQueue()
+APP_NAME = "G10S Remote Plus"
+APP_VERSION = "1.3.0-beta.1"
 VID, PID = 0x1915, 0x1025
 VOICE_USAGE = 0x00CF          # 消费类控制 usage：语音键
 CONSUMER_PAGE = 0x000C
 
 LOCALAPPDATA = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-DATA_DIR = os.path.join(LOCALAPPDATA, "G10SVoice")
+DATA_DIR = os.path.join(LOCALAPPDATA, "G10SRemotePlus")
 os.environ["G10S_DATA_DIR"] = DATA_DIR            # 给 mic_policy 用来放备份文件
-INSTALL_DIR = os.path.join(LOCALAPPDATA, "Programs", "G10SVoice")
-EXE_NAME = "G10SVoice.exe"
+INSTALL_DIR = os.path.join(LOCALAPPDATA, "Programs", "G10SRemotePlus")
+EXE_NAME = "G10SRemotePlus.exe"
 INSTALLED_EXE = os.path.join(INSTALL_DIR, EXE_NAME)
 
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
@@ -51,8 +53,8 @@ LOG_PATH = os.path.join(DATA_DIR, "g10s_voice.log")
 BASE = os.path.dirname(os.path.abspath(__file__))
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-RUN_VALUE = "G10SVoice"
-UNINST_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\G10SVoice"
+RUN_VALUE = "G10SRemotePlus"
+UNINST_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\G10SRemotePlus"
 
 DEFAULT_CONFIG = {
     # target:
@@ -181,11 +183,14 @@ def _send(*events) -> None:
         arr[i].type = 1
         arr[i].ki.wVk = vk
         arr[i].ki.wScan = 0
-        arr[i].ki.dwFlags = KEYEVENTF_KEYUP if up else 0
-    user32.SendInput(len(events), arr, ctypes.sizeof(INPUT))
+        extended = 33 <= vk <= 46 or vk in (91,92,93,163,165) or 166 <= vk <= 183
+        arr[i].ki.dwFlags = (KEYEVENTF_KEYUP if up else 0) | int(extended)
+    if user32.SendInput(len(events), arr, ctypes.sizeof(INPUT)) != len(events):
+        log("系统未接收全部按键，请检查目标窗口权限")
 
 
 # ---------------------------------------------------------------- 状态
+EXCLUSIVE = False
 CONFIG = dict(DEFAULT_CONFIG)
 VERBOSE = False
 _active = threading.Event()          # 是否正在"说话"
@@ -299,7 +304,7 @@ def find_remote_mic():
     return None
 
 
-def vad_worker(mic_index, stop_flag: threading.Event) -> None:
+def vad_worker(mic_index, session_start: float) -> None:
     """dictation 期间监听麦克风电平：说过话后长时间静音 -> 自动结束。"""
     import numpy as np
     import sounddevice as sd
@@ -312,9 +317,13 @@ def vad_worker(mic_index, stop_flag: threading.Event) -> None:
     try:
         with sd.InputStream(device=mic_index, channels=1, samplerate=fs,
                             dtype="float32", blocksize=block) as st:
-            while not stop_flag.is_set():
+            while _active_since[0] == session_start and _active.is_set():
                 data, _ = st.read(block)
-                rms = float(np.sqrt(np.mean(data[:, 0] ** 2)) + 1e-12)
+                if _active_since[0] != session_start:
+                    return
+                # Suppress DC and slow baseline drift using a 1 ms difference.
+                x = data[:, 0]
+                rms = float(np.sqrt(np.mean((x[16:] - x[:-16]) ** 2) / 2))
                 now = time.time()
                 if rms >= CONFIG["min_speech_rms"]:
                     heard = True
@@ -329,7 +338,7 @@ def vad_worker(mic_index, stop_flag: threading.Event) -> None:
                     return
     except Exception as e:
         log(f"VAD 不可用（不影响快捷键）：{e}")
-        while not stop_flag.is_set():
+        while _active_since[0] == session_start and _active.is_set():
             if (time.time() - started) * 1000 >= CONFIG["max_record_ms"]:
                 stop_dictation("max_record")
                 return
@@ -353,6 +362,7 @@ def hid_worker() -> None:
     while not _quit.is_set():
         path = find_consumer_device()
         if not path:
+            panel_events.put("offline")
             time.sleep(2.0)
             continue
         dev = None
@@ -361,6 +371,7 @@ def hid_worker() -> None:
             dev.open_path(path)
             dev.set_nonblocking(1)
             log(f"已连接遥控器接收器: {path.decode(errors='replace')[-40:]}")
+            panel_events.put("online")
             last = None
             while not _quit.is_set():
                 data = dev.read(64, 0)
@@ -368,6 +379,8 @@ def hid_worker() -> None:
                     usage = data[1] | (data[2] << 8) if len(data) >= 3 else 0
                     if usage != last:
                         log(f"HID usage=0x{usage:04X}")
+                        if usage:
+                            panel_events.put(f"hid:{usage}")
                         if usage == VOICE_USAGE:
                             if _active.is_set():
                                 stop_dictation("key")
@@ -378,6 +391,7 @@ def hid_worker() -> None:
                     time.sleep(0.004)
         except Exception as e:
             log(f"HID 读取出错，重连中：{e}")
+            panel_events.put("offline")
             stop_dictation("hid error")
         finally:
             if dev is not None:
@@ -417,7 +431,7 @@ def acquire_single_instance() -> bool:
     """命名互斥体防止重复启动（否则一个按键会被处理两次）。"""
     handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
     if not handle:
-        return True
+        return False
     if ctypes.get_last_error() == 183:      # ERROR_ALREADY_EXISTS
         return False
     globals()["_mutex"] = handle            # 保活
@@ -460,7 +474,7 @@ def _write_uninstall_key(size_kb: int) -> None:
         for name, val in [
             ("DisplayName", APP_NAME),
             ("DisplayVersion", APP_VERSION),
-            ("Publisher", "本机"),
+            ("Publisher", "wayart"),
             ("DisplayIcon", f"{INSTALLED_EXE},0"),
             ("InstallLocation", INSTALL_DIR),
             ("UninstallString", f'"{INSTALLED_EXE}" --uninstall'),
@@ -483,49 +497,15 @@ def _delete_uninstall_key() -> None:
         pass
 
 
-def _kill_instances() -> None:
-    """结束其它正在跑的 G10SVoice（不杀自己）。"""
-    try:
-        ps = (
-            "$me=%d; Get-CimInstance Win32_Process -Filter \"Name='%s'\" | "
-            "Where-Object { $_.ProcessId -ne $me } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
-            % (os.getpid(), EXE_NAME)
-        )
-        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-                       creationflags=_no_window_flags(), timeout=20)
-    except Exception:
-        pass
-
-
-def _spawn_detached(cmdline: str) -> bool:
-    """用 WMI 起一个"不是自己子进程"的进程：这样本进程立刻退出也不会把它带走
-    （普通 Popen 在作业对象/沙箱里会被一起杀掉，卸载时就删不掉自己）。"""
-    try:
-        inner = cmdline.replace("'", "''")
-        ps = (
-            "$c = '" + inner + "'; "
-            "Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
-            "-Arguments @{CommandLine=$c} | Out-Null"
-        )
-        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-                       creationflags=_no_window_flags(), timeout=30,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return True
-    except Exception as e:
-        log(f"WMI 启动失败，退回 Popen：{e}")
-    try:
-        subprocess.Popen(["cmd", "/c", cmdline], close_fds=True,
-                         creationflags=0x00000008 | _no_window_flags())
-        return True
-    except Exception as e:
-        log(f"Popen 启动也失败：{e}")
-        return False
+def spawn_copy(args):
+    env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+    subprocess.Popen(args, env=env, close_fds=True, creationflags=_no_window_flags())
 
 
 def do_install(quiet: bool = False) -> int:
     if not FROZEN:
         if not quiet:
-            message_box("这是开发版脚本，请用打包好的 G10SVoice.exe 安装。",
+            message_box("这是开发版脚本，请用打包好的 G10SRemotePlus.exe 安装。",
                         APP_NAME, MB_OK | MB_ICONWARNING)
         return 1
     if os.path.normcase(sys.executable) == os.path.normcase(INSTALLED_EXE):
@@ -535,27 +515,23 @@ def do_install(quiet: bool = False) -> int:
         return 0
     if not quiet:
         r = message_box(
-            "要不要把「G10S 语音桥」安装到本机？\n\n"
+            "要不要把「G10S Remote Plus」安装到本机？\n\n"
             "• 装到当前用户目录，不需要管理员权限\n"
             "• 开机自动启动，右下角托盘有图标\n"
-            "• 不修改任何系统设置（只在说话那几秒临时切一下默认麦克风）\n"
+            "• 默认启用听写时临时切换麦克风。驱动切换需另外确认\n"
             "• 随时可在托盘菜单或「应用和功能」里卸载",
             APP_NAME + " 安装", MB_YESNO | MB_ICONINFORMATION)
         if r != IDYES:
             return 0
+    if not acquire_single_instance():
+        message_box("请先从托盘退出旧版语音桥或 Plus 再安装。", APP_NAME, MB_OK)
+        return 1
     _ensure_dirs()
     os.makedirs(INSTALL_DIR, exist_ok=True)
     src = sys.executable
     tmp = INSTALLED_EXE + ".new"
     with open(src, "rb") as f, open(tmp, "wb") as g:
         g.write(f.read())
-    _kill_instances()
-    try:
-        if os.path.exists(INSTALLED_EXE):
-            os.chmod(INSTALLED_EXE, 0o700)
-            os.remove(INSTALLED_EXE)
-    except OSError:
-        pass
     os.replace(tmp, INSTALLED_EXE)
     set_autostart(True)
     try:
@@ -563,7 +539,8 @@ def do_install(quiet: bool = False) -> int:
     except Exception as e:
         log(f"写卸载信息失败：{e}")
     log(f"已安装到 {INSTALL_DIR}")
-    _spawn_detached(f'"{INSTALLED_EXE}" --run')
+    kernel32.CloseHandle(_mutex)
+    spawn_copy([INSTALLED_EXE, '--panel'])
     if FROZEN and os.path.normcase(sys.executable) != os.path.normcase(INSTALLED_EXE):
         time.sleep(0.6)
         return 0
@@ -575,10 +552,16 @@ def do_install(quiet: bool = False) -> int:
 
 
 def do_uninstall(quiet: bool = False) -> int:
+    if EXCLUSIVE:
+        message_box("请先在驱动工具中恢复 HID，重新打开程序后再卸载。", APP_NAME, MB_OK)
+        return 1
+    if "_mutex" not in globals() and not acquire_single_instance():
+        message_box("请先退出托盘程序再卸载。", APP_NAME, MB_OK)
+        return 1
     if not quiet:
         r = message_box(
-            "要卸载「G10S 语音桥」吗？\n\n"
-            "会删掉：程序目录、开机自启项、配置和日志。\n"
+            "要卸载「G10S Remote Plus」吗？\n\n"
+            "移除程序和开机启动项，保留个人配置和日志。\n"
             "不会动：系统声音设置（说话时会自动恢复原样）、Python 环境。",
             APP_NAME + " 卸载", MB_YESNO | MB_ICONWARNING)
         if r != IDYES:
@@ -589,55 +572,25 @@ def do_uninstall(quiet: bool = False) -> int:
     except Exception:
         pass
     _delete_uninstall_key()
-    _kill_instances()
-    # 自己退出后由后台脚本清理目录（exe 正在运行时删不掉自己），带重试防文件占用
-    cleanup_ps1 = os.path.join(os.environ.get("TEMP", DATA_DIR), "g10s_uninstall.ps1")
+    # Delete only our executable after the one-file bootloader releases it.
+    env = dict(os.environ, G10S_REMOVE_FILE=INSTALLED_EXE)
     script = (
-        f"$targets = @('{INSTALL_DIR}', '{DATA_DIR}')\n"
-        "Start-Sleep -Milliseconds 1500\n"
-        "foreach ($t in $targets) {\n"
-        "  for ($i = 0; $i -lt 40; $i++) {\n"
-        "    if (-not (Test-Path -LiteralPath $t)) { break }\n"
-        "    Remove-Item -LiteralPath $t -Recurse -Force -ErrorAction SilentlyContinue\n"
-        "    Start-Sleep -Milliseconds 500\n"
-        "  }\n"
-        "}\n"
-        "Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n"
+        "$f=$env:G10S_REMOVE_FILE; "
+        "for($i=0;$i -lt 40;$i++){Start-Sleep -Milliseconds 500; "
+        "if(!(Test-Path -LiteralPath $f)){break}; "
+        "Remove-Item -LiteralPath $f -ErrorAction SilentlyContinue}"
     )
-    try:
-        with open(cleanup_ps1, "w", encoding="utf-8-sig") as f:
-            f.write(script)
-        _spawn_detached(f'powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{cleanup_ps1}"')
-    except Exception as e:
-        log(f"清理脚本生成失败，改用 cmd：{e}")
-        _spawn_detached(f'ping 127.0.0.1 -n 4 >nul & rmdir /s /q "{INSTALL_DIR}" & rmdir /s /q "{DATA_DIR}"')
-    log("卸载中……")
-    if not quiet:
-        message_box("已卸载。托盘图标会在几秒内消失。", APP_NAME, MB_OK | MB_ICONINFORMATION)
+    powershell = os.path.join(os.environ["SystemRoot"],"System32","WindowsPowerShell","v1.0","powershell.exe")
+    subprocess.Popen([powershell,"-NoProfile","-NonInteractive","-Command",script],
+                     env=env, creationflags=_no_window_flags(), close_fds=True)
     _quit.set()
-    time.sleep(0.3)
     return 0
 
 
 # ---------------------------------------------------------------- 托盘
 def tray_image(size: int = 64):
-    from PIL import Image, ImageDraw
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    s = size / 256.0
-
-    def r(*v):
-        return [x * s for x in v]
-
-    d.rounded_rectangle(r(56, 12, 200, 244), radius=46 * s, fill=(26, 26, 30, 255))
-    d.ellipse(r(76, 56, 180, 160), outline=(255, 122, 26, 255), width=max(2, int(13 * s)))
-    d.rounded_rectangle(r(114, 84, 142, 128), radius=14 * s, fill=(255, 122, 26, 255))
-    d.arc(r(101, 96, 155, 146), start=0, end=180, fill=(255, 122, 26, 255), width=max(1, int(8 * s)))
-    d.line(r(128, 146, 128, 160), fill=(255, 122, 26, 255), width=max(1, int(8 * s)))
-    d.line(r(112, 161, 144, 161), fill=(255, 122, 26, 255), width=max(1, int(8 * s)))
-    d.rounded_rectangle(r(92, 186, 164, 204), radius=9 * s, fill=(70, 70, 78, 255))
-    d.rounded_rectangle(r(92, 214, 164, 232), radius=9 * s, fill=(70, 70, 78, 255))
-    return img
+    from brand import icon
+    return icon(size)
 
 
 def open_path(path: str) -> None:
@@ -671,35 +624,36 @@ def run_tray() -> None:
         icon.stop()
 
     def do_uninstall_ui(icon, item):
-        icon.stop()
-        _quit.set()
-        threading.Thread(target=do_uninstall, args=(False,), daemon=True).start()
+        do_uninstall()
+        if _quit.is_set():
+            icon.stop()
 
     menu = pystray.Menu(
+        pystray.MenuItem("飞鼠控制台", lambda icon, item: panel_events.put("show"), default=True),
         pystray.MenuItem(status_text, None, enabled=False),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("打开日志", show_log),
         pystray.MenuItem("重新加载配置", reload_cfg),
-        pystray.MenuItem("开机自动启动", toggle_autostart, checked=lambda i: autostart_enabled()),
+        pystray.MenuItem("开机自动启动", toggle_autostart, checked=lambda i: autostart_enabled(), visible=is_installed_here()),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("打开安装目录", lambda i, it: open_path(INSTALL_DIR)),
-        pystray.MenuItem("卸载", do_uninstall_ui),
+        pystray.MenuItem("打开配置目录", lambda i, it: open_path(DATA_DIR)),
+        pystray.MenuItem("卸载", do_uninstall_ui, visible=is_installed_here()),
         pystray.MenuItem("退出", do_quit),
     )
-    icon = pystray.Icon("G10SVoice", tray_image(), APP_NAME, menu)
+    icon = pystray.Icon("G10SRemotePlus", tray_image(), APP_NAME, menu)
     icon.run()
 
 
 def start_workers() -> None:
     mic = find_remote_mic()
     log(f"遥控器麦克风: {mic}")
-    threading.Thread(target=hid_worker, daemon=True).start()
+    if not EXCLUSIVE:
+        threading.Thread(target=hid_worker, daemon=True).start()
 
     def vad_loop():
         while not _quit.is_set():
             if _active.is_set():
-                stop_flag = threading.Event()
-                vad_worker(mic, stop_flag)
+                vad_worker(mic, _active_since[0])
             else:
                 time.sleep(0.1)
 
@@ -736,10 +690,31 @@ def run_test() -> int:
 
 def main() -> int:
     global VERBOSE
+    if "--self-check" in sys.argv:
+        import tempfile
+        from pathlib import Path
+        from profiles import PRESETS, merge
+        from remote import Remote
+        from panel import Panel
+        import hid, sounddevice, pystray, exclusive, driver_ui
+        if FROZEN:
+            import receiver_driver
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Remote(Path(tmp) / "remote.json")
+            merge(model, PRESETS["演示"])
+            if model.action("menu")[1] != "F5" or not tray_image():
+                return 1
+        return 0
+    if sys.argv[1:2] == ["--driver-tool"]:
+        from driver_ui import run
+        return run()
     VERBOSE = ("-v" in sys.argv or "--verbose" in sys.argv) or (not FROZEN)
     _ensure_dirs()
     load_config()
 
+    global EXCLUSIVE
+    from winusb_remote import paths
+    EXCLUSIVE = "--exclusive" in sys.argv or bool(paths())
     if "--uninstall" in sys.argv:
         return do_uninstall(quiet="--quiet" in sys.argv)
     if "--install" in sys.argv:
@@ -748,10 +723,15 @@ def main() -> int:
         return run_test()
 
     # 未安装状态双击 exe：先问要不要安装
-    if FROZEN and not is_installed_here() and "--run" not in sys.argv:
+    if FROZEN and not is_installed_here() and "--run" not in sys.argv and "--panel" not in sys.argv:
         return do_install()
 
     if not acquire_single_instance():
+        if "--run" not in sys.argv:
+            event = kernel32.OpenEventW(2, False, "Local\\G10SPanelShow")
+            if event:
+                kernel32.SetEvent(event)
+                kernel32.CloseHandle(event)
         log("已有一个语音桥在跑，本次退出")
         return 0
 
@@ -759,12 +739,29 @@ def main() -> int:
     log(f"{APP_NAME} v{APP_VERSION} 启动 (目标 {'Win+H' if is_winh() else 'Ctrl+Win'})")
     start_workers()
 
+    def tray():
+        try:
+            run_tray()
+        except Exception:
+            log("托盘初始化失败：" + traceback.format_exc())
+            panel_events.put("show")
+
     try:
-        run_tray()
+        from panel import Panel
+        ui = Panel(sys.modules[__name__], hidden="--run" in sys.argv)
+        event = kernel32.CreateEventW(None, False, False, "Local\\G10SPanelShow")
+
+        def watch():
+            while event and not _quit.is_set():
+                if kernel32.WaitForSingleObject(event, 500) == 0:
+                    panel_events.put("show")
+
+        threading.Thread(target=watch, daemon=True).start()
+        threading.Thread(target=tray, daemon=True).start()
+        ui.root.mainloop()
     except Exception:
-        log("托盘初始化失败，退化成无界面常驻：\n" + traceback.format_exc())
-        while not _quit.is_set():
-            time.sleep(0.5)
+        log("面板初始化失败，继续运行语音桥：" + traceback.format_exc())
+        run_tray()
     finally:
         _quit.set()
         stop_dictation("exit")
